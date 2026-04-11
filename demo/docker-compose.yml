@@ -1,68 +1,179 @@
+# ============================================================
+# Docker Compose 配置文件
+# ============================================================
+# 作用：用一份声明式配置，把多组件环境变成一条命令可复现。
+# 本 Demo 包含 4 个服务：app（Go 应用）、nginx（反向代理）、mysql（数据库）、jaeger（链路追踪）。
+# 使用方式：在 demo 目录下执行 docker compose up --build -d
+# ============================================================
+
 services:
+
+  # ----------------------------------------------------------
+  # app 服务：Go 后端应用（Gin + GORM + OTel）
+  # ----------------------------------------------------------
+  # 职责：接收 API 请求，执行业务逻辑，读写数据库，上报链路追踪数据。
   app:
+    # build：从本地 Dockerfile 构建镜像，而不是拉取远程镜像。
+    # context 指定构建上下文目录为 ./app，Dockerfile 位于该目录下。
+    # 多阶段构建（见 Dockerfile）会先用 golang:1.26-alpine 编译，再用 alpine:3.22 运行。
     build:
       context: ./app
       dockerfile: Dockerfile
+
+    # environment：通过环境变量注入运行时配置。
+    # 所有值都引用 .env 文件中的变量，实现"一份代码，多份配置"。
+    # 这样切换环境（本地/测试/生产）时只需改 .env，不需要改代码或 Compose 文件。
     environment:
-      APP_PORT: ${APP_PORT}
-      APP_ENV: ${APP_ENV}
-      GIN_MODE: ${GIN_MODE}
-      MYSQL_HOST: ${MYSQL_HOST}
-      MYSQL_PORT: ${MYSQL_PORT}
-      MYSQL_USER: ${MYSQL_USER}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
-      MYSQL_DATABASE: ${MYSQL_DATABASE}
-      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME}
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT}
+      APP_PORT: ${APP_PORT}                         # Go 服务监听端口（如 8080）
+      APP_ENV: ${APP_ENV}                           # 运行环境标识（如 development / production）
+      GIN_MODE: ${GIN_MODE}                         # Gin 框架运行模式（debug / release）
+      MYSQL_HOST: ${MYSQL_HOST}                     # MySQL 主机地址（容器网络中用服务名 mysql 访问）
+      MYSQL_PORT: ${MYSQL_PORT}                     # MySQL 端口（容器内部端口 3306）
+      MYSQL_USER: ${MYSQL_USER}                     # MySQL 用户名
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}             # MySQL 密码（敏感信息，不硬编码在代码中）
+      MYSQL_DATABASE: ${MYSQL_DATABASE}             # MySQL 数据库名
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME}       # OpenTelemetry 服务名，在 Jaeger 中显示为服务标识
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT}  # OTel 导出端点，指向 Jaeger 的 OTLP 接收端口
+
+    # depends_on：声明服务启动依赖关系。
+    # 注意：depends_on 只控制启动顺序，不代表服务"真正就绪"。
+    # 这里 mysql 使用了 condition: service_healthy，表示 app 会等到 mysql 健康检查通过后才启动。
+    # 这是避免 app 在数据库尚未就绪时提前连接失败的关键设计。
     depends_on:
       mysql:
-        condition: service_healthy
+        condition: service_healthy    # 等 mysql 健康检查通过
       jaeger:
-        condition: service_started
+        condition: service_started    # 只等 jaeger 启动即可（Jaeger 无需健康检查）
+
+    # expose：仅向同一 Docker 网络内的其他容器暴露端口，不映射到宿主机。
+    # 这意味着外部无法直接访问 app:8080，必须通过 Nginx 反向代理才能进入。
+    # 这是一种安全设计：Nginx 作为统一入口，app 不直接暴露。
     expose:
       - "8080"
+
+    # restart：容器异常退出时自动重启策略。
+    # unless-stopped：除非手动停止，否则总是重启。适合生产环境。
     restart: unless-stopped
 
+  # ----------------------------------------------------------
+  # nginx 服务：统一入口与反向代理
+  # ----------------------------------------------------------
+  # 职责：作为所有外部请求的统一入口，将 /api/* 请求转发到 Go 服务。
+  # 为什么不直接暴露 Go 服务？因为 Nginx 可以承担负载均衡、静态资源服务、SSL 终止等职责。
   nginx:
+    # image：直接使用官方 Nginx 镜像，无需本地构建。
+    # alpine 版本更轻量，适合容器环境。
     image: nginx:1.27-alpine
+
+    # ports：将宿主机端口映射到容器端口。
+    # 格式为 "宿主机端口:容器端口"。
+    # ${NGINX_PORT:-8080} 表示读取环境变量 NGINX_PORT，如果未设置则默认为 8080。
+    # 容器内 Nginx 监听 80 端口（见 nginx.conf 中的 listen 80）。
+    # 所以最终效果：宿主机 8080 -> Nginx 容器 80 -> 反向代理到 app:8080。
     ports:
       - "${NGINX_PORT:-8080}:80"
+
+    # volumes：将本地文件挂载到容器内。
+    # ./nginx/nginx.conf 挂载到容器内 /etc/nginx/conf.d/default.conf，
+    # 这是 Nginx 默认加载的配置文件路径。
+    # :ro 表示 read-only（只读），容器内不会修改该配置文件。
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+    # Nginx 依赖 app 服务，确保 app 先启动。
+    # 这里只用了 service_started，因为 app 没有配置 healthcheck。
     depends_on:
       app:
         condition: service_started
+
     restart: unless-stopped
 
+  # ----------------------------------------------------------
+  # mysql 服务：数据存储
+  # ----------------------------------------------------------
+  # 职责：提供关系型数据库服务，存储用户等业务数据。
   mysql:
+    # image：使用 MySQL 8.4 官方镜像。
     image: mysql:8.4
+
+    # environment：MySQL 初始化配置。
+    # 这些变量在 MySQL 容器首次启动时生效，用于创建 root 用户、数据库和普通用户。
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-      MYSQL_DATABASE: ${MYSQL_DATABASE}
-      MYSQL_USER: ${MYSQL_USER}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}   # root 用户密码
+      MYSQL_DATABASE: ${MYSQL_DATABASE}             # 首次启动时自动创建的数据库名
+      MYSQL_USER: ${MYSQL_USER}                     # 创建一个普通用户
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}             # 普通用户的密码
+
+    # ports：将 MySQL 容器的 3306 端口映射到宿主机。
+    # 默认映射到宿主机的 3307 端口，避免与本地可能已安装的 MySQL 冲突。
+    # 容器之间通信不经过这个端口映射，而是直接用服务名 + 内部端口（mysql:3306）。
     ports:
       - "${MYSQL_HOST_PORT:-3307}:3306"
+
+    # volumes：数据持久化与初始化。
     volumes:
+      # mysql-data 是一个命名卷（named volume），定义在文件底部的 volumes 部分。
+      # 将 MySQL 的数据目录 /var/lib/mysql 挂载到该卷。
+      # 这样即使容器被删除重建，数据库数据也不会丢失。
+      # 这就是"数据卷"的作用：数据不随容器销毁而丢失。
       - mysql-data:/var/lib/mysql
+      # 将本地的初始化 SQL 脚本挂载到 MySQL 容器的自动执行目录。
+      # MySQL 容器首次启动时会自动执行 /docker-entrypoint-initdb.d/ 下的 .sql 文件。
+      # 这确保了数据库表结构和示例数据在启动时就自动创建好。
       - ./mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+    # healthcheck：容器健康检查配置。
+    # 这是本 Demo 中一个非常关键的设计点。
+    # 问题背景：depends_on 只保证启动顺序，不保证服务就绪。
+    # MySQL 启动后需要几秒到十几秒才能真正接受连接，如果 app 提前连接就会报错。
+    # healthcheck 让 Docker 定期检查 MySQL 是否真正可用，
+    # 只有健康检查通过后，依赖它的 app 服务才会启动。
     healthcheck:
+      # test：健康检查命令。
+      # 使用 mysqladmin ping 命令检测 MySQL 是否可以响应连接。
+      # -h 127.0.0.1：连接本机（容器内）的 MySQL。
+      # -uroot：使用 root 用户。
+      # -p$${MYSQL_ROOT_PASSWORD}：使用环境变量中的 root 密码。
+      # 注意：$$ 是 Compose 中的转义，表示 $ 符号本身（避免被 Compose 的变量替换机制误解析）。
+      # --silent：安静模式，只在连接失败时输出信息。
       test:
         [
           "CMD-SHELL",
           "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD} --silent",
         ]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-      start_period: 20s
+      interval: 5s        # 每 5 秒执行一次健康检查
+      timeout: 5s         # 单次检查超时时间 5 秒
+      retries: 20         # 连续失败 20 次才标记为 unhealthy（最多等待 20*5=100 秒）
+      start_period: 20s   # 容器启动后 20 秒内的失败不计入 retries（给 MySQL 充足的初始化时间）
+
     restart: unless-stopped
 
+  # ----------------------------------------------------------
+  # jaeger 服务：链路追踪的可视化后端
+  # ----------------------------------------------------------
+  # 职责：接收 OpenTelemetry 导出的 trace 数据，并提供 Web UI 查看。
+  # 数据流：Go App -> OTLP HTTP Exporter -> Jaeger (端口 4318)。
+  # Jaeger UI 端口为 16686，可以在浏览器中查看请求的完整链路。
   jaeger:
+    # image：使用 Jaeger 官方镜像。
+    # 该镜像默认以 all-in-one 模式运行，包含 collector + query + UI，适合开发和教学。
     image: cr.jaegertracing.io/jaegertracing/jaeger:2.15.0
+
+    # ports：暴露 Jaeger UI 端口。
+    # 默认映射到宿主机的 16686 端口，浏览器访问 http://localhost:16686 即可打开 Jaeger UI。
+    # Jaeger 还会自动监听 4318 端口（OTLP HTTP 接收端口），app 通过该端口上报 trace 数据。
+    # 容器间通过 jaeger:4318 访问，不需要端口映射。
     ports:
       - "${JAEGER_UI_PORT:-16686}:16686"
+
     restart: unless-stopped
 
+# ============================================================
+# volumes：命名卷定义
+# ============================================================
+# 命名卷由 Docker 管理，数据持久化在宿主机的 Docker 存储区域。
+# 相比 bind mount（直接挂载本地目录），命名卷更适合存放数据库等需要 Docker 管理的数据。
+# 执行 docker compose down 时卷不会被删除（需要加 -v 参数才会删除）。
+# ============================================================
 volumes:
-  mysql-data:
+  mysql-data:    # MySQL 数据持久化卷，挂载到 mysql 服务的 /var/lib/mysql
