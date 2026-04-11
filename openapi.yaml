@@ -1,0 +1,455 @@
+openapi: 3.0.3
+
+info:
+  title: 运维与观测 Demo API
+  description: |
+    后端第三节课（运维与观测专题）配套 Demo 的接口文档。
+
+    请求链路：Client -> Nginx(8080) -> Go App(8080) -> MySQL。
+    所有响应均附带 `trace_id`，可在 Jaeger UI (http://localhost:16686) 中查看对应链路。
+  version: 1.0.0
+
+servers:
+  - url: http://localhost:8080
+    description: 本地 Docker Compose 环境（通过 Nginx 入口）
+
+tags:
+  - name: Health
+    description: 健康检查
+  - name: User
+    description: 用户 CRUD
+
+paths:
+  /api/health:
+    get:
+      tags: [Health]
+      summary: 健康检查
+      description: 同时检查服务进程和数据库连通性。
+      operationId: healthCheck
+      responses:
+        "200":
+          description: 服务健康，数据库连通
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/TraceResponse"
+                  - type: object
+                    properties:
+                      message:
+                        type: string
+                        example: service is healthy
+                      database:
+                        type: string
+                        example: up
+              example:
+                message: service is healthy
+                database: up
+                trace_id: abc123def456
+        "503":
+          description: 服务不可用，数据库连接失败
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/TraceResponse"
+                  - type: object
+                    properties:
+                      message:
+                        type: string
+                        example: service is unhealthy
+                      database:
+                        type: string
+                        example: down
+              example:
+                message: service is unhealthy
+                database: down
+                trace_id: abc123def456
+
+  /api/users:
+    get:
+      tags: [User]
+      summary: 查询用户列表
+      description: 返回所有用户，按 ID 升序排列。
+      operationId: listUsers
+      responses:
+        "200":
+          description: 查询成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: users fetched
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/User"
+                  trace_id:
+                    type: string
+              example:
+                message: users fetched
+                data:
+                  - id: 1
+                    name: Demo User
+                    email: demo@example.com
+                    created_at: "2025-06-01T12:00:00Z"
+                    updated_at: "2025-06-01T12:00:00Z"
+                trace_id: abc123def456
+        "500":
+          description: 服务器内部错误
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: internal server error
+                trace_id: abc123def456
+
+    post:
+      tags: [User]
+      summary: 创建用户
+      description: 创建一个新用户，邮箱必须唯一。
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUserRequest"
+            example:
+              name: Alice
+              email: alice@example.com
+      responses:
+        "201":
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: user created
+                  data:
+                    $ref: "#/components/schemas/User"
+                  trace_id:
+                    type: string
+              example:
+                message: user created
+                data:
+                  id: 2
+                  name: Alice
+                  email: alice@example.com
+                  created_at: "2025-06-01T12:00:00Z"
+                  updated_at: "2025-06-01T12:00:00Z"
+                trace_id: abc123def456
+        "400":
+          description: 请求参数无效
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: invalid request body
+                trace_id: abc123def456
+        "409":
+          description: 邮箱已存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: email already exists
+                trace_id: abc123def456
+        "500":
+          description: 服务器内部错误
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: internal server error
+                trace_id: abc123def456
+
+  /api/users/{id}:
+    get:
+      tags: [User]
+      summary: 查询单个用户
+      description: 根据 ID 查询单个用户的详细信息。
+      operationId: getUser
+      parameters:
+        - $ref: "#/components/parameters/UserID"
+      responses:
+        "200":
+          description: 查询成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: user fetched
+                  data:
+                    $ref: "#/components/schemas/User"
+                  trace_id:
+                    type: string
+              example:
+                message: user fetched
+                data:
+                  id: 1
+                  name: Demo User
+                  email: demo@example.com
+                  created_at: "2025-06-01T12:00:00Z"
+                  updated_at: "2025-06-01T12:00:00Z"
+                trace_id: abc123def456
+        "400":
+          description: ID 格式无效
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: id must be an unsigned integer
+                trace_id: abc123def456
+        "404":
+          description: 用户不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: user not found
+                trace_id: abc123def456
+        "500":
+          description: 服务器内部错误
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+    put:
+      tags: [User]
+      summary: 更新用户
+      description: 更新指定 ID 用户的姓名和邮箱，新邮箱不能与其他用户重复。
+      operationId: updateUser
+      parameters:
+        - $ref: "#/components/parameters/UserID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserRequest"
+            example:
+              name: Alice Updated
+              email: alice.new@example.com
+      responses:
+        "200":
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: user updated
+                  data:
+                    $ref: "#/components/schemas/User"
+                  trace_id:
+                    type: string
+              example:
+                message: user updated
+                data:
+                  id: 1
+                  name: Alice Updated
+                  email: alice.new@example.com
+                  created_at: "2025-06-01T12:00:00Z"
+                  updated_at: "2025-06-01T12:30:00Z"
+                trace_id: abc123def456
+        "400":
+          description: ID 格式无效 或 请求参数无效
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                invalid_id:
+                  value:
+                    message: id must be an unsigned integer
+                    trace_id: abc123def456
+                invalid_body:
+                  value:
+                    message: invalid request body
+                    trace_id: abc123def456
+        "404":
+          description: 用户不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: user not found
+                trace_id: abc123def456
+        "409":
+          description: 新邮箱已被其他用户占用
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: email already exists
+                trace_id: abc123def456
+        "500":
+          description: 服务器内部错误
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+    delete:
+      tags: [User]
+      summary: 删除用户
+      description: 根据 ID 删除指定用户。
+      operationId: deleteUser
+      parameters:
+        - $ref: "#/components/parameters/UserID"
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceResponse"
+              example:
+                message: user deleted
+                trace_id: abc123def456
+        "400":
+          description: ID 格式无效
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: id must be an unsigned integer
+                trace_id: abc123def456
+        "404":
+          description: 用户不存在
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                message: user not found
+                trace_id: abc123def456
+        "500":
+          description: 服务器内部错误
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  parameters:
+    UserID:
+      name: id
+      in: path
+      required: true
+      description: 用户 ID（正整数）
+      schema:
+        type: integer
+        format: uint64
+        minimum: 1
+
+  schemas:
+    User:
+      type: object
+      description: 用户信息
+      properties:
+        id:
+          type: integer
+          format: uint64
+          description: 用户 ID（主键，自增）
+          example: 1
+        name:
+          type: string
+          description: 用户名
+          maxLength: 64
+          example: Demo User
+        email:
+          type: string
+          description: 邮箱（唯一）
+          maxLength: 128
+          format: email
+          example: demo@example.com
+        created_at:
+          type: string
+          format: date-time
+          description: 创建时间
+          example: "2025-06-01T12:00:00Z"
+        updated_at:
+          type: string
+          format: date-time
+          description: 更新时间
+          example: "2025-06-01T12:00:00Z"
+
+    CreateUserRequest:
+      type: object
+      description: 创建用户请求体
+      required: [name, email]
+      properties:
+        name:
+          type: string
+          description: 用户名（2-64 个字符）
+          minLength: 2
+          maxLength: 64
+          example: Alice
+        email:
+          type: string
+          description: 邮箱（合法邮箱格式，最大 128 字符）
+          maxLength: 128
+          format: email
+          example: alice@example.com
+
+    UpdateUserRequest:
+      type: object
+      description: 更新用户请求体
+      required: [name, email]
+      properties:
+        name:
+          type: string
+          description: 用户名（2-64 个字符）
+          minLength: 2
+          maxLength: 64
+          example: Alice Updated
+        email:
+          type: string
+          description: 邮箱（合法邮箱格式，最大 128 字符）
+          maxLength: 128
+          format: email
+          example: alice.new@example.com
+
+    TraceResponse:
+      type: object
+      description: 带 trace_id 的通用响应
+      properties:
+        message:
+          type: string
+        trace_id:
+          type: string
+          description: OpenTelemetry Trace ID，可在 Jaeger 中查看对应链路
+
+    ErrorResponse:
+      type: object
+      description: 错误响应
+      properties:
+        message:
+          type: string
+          description: 错误描述
+        trace_id:
+          type: string
+          description: OpenTelemetry Trace ID，可在 Jaeger 中查看对应链路
